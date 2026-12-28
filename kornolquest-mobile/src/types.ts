@@ -52,6 +52,32 @@ export interface Quest {
 
 export type SpeedMode = "realtime" | "balanced" | "fast";
 
+export type QuestRunMode = "auto" | "selected";
+export type EngineState = "Idle" | "Running" | "Paused";
+
+export interface QuestDisplayItem {
+    id: string;
+    name: string;
+    detail: string;
+    expiresAt: string | null;
+    progress: number;
+    target: number;
+    enrolled: boolean;
+    completed: boolean;
+    claimable: boolean;
+    eligible: boolean;
+}
+
+export interface EngineSnapshot {
+    state: EngineState;
+    activeQuestId: string | null;
+    activeQuestName: string | null;
+    activeProgress: number;
+    activeTarget: number;
+    trackedCount: number;
+    claimableCount: number;
+}
+
 export interface QuestifySettings {
     autoEnroll: boolean;
     autoComplete: boolean;
@@ -81,6 +107,8 @@ export interface QuestifySettings {
      * Off by default; the extra logging is the only effect.
      */
     debugMode: boolean;
+    runMode: QuestRunMode;
+    targetQuestId: string | null;
 }
 
 export const defaultSettings: QuestifySettings = {
@@ -91,4 +119,6 @@ export const defaultSettings: QuestifySettings = {
     experimentalHeartbeats: false,
     pollIntervalSeconds: 60,
     debugMode: false,
+    runMode: "auto",
+    targetQuestId: null,
 };

@@ -29,9 +29,9 @@
 // own identity, which Discord accepts.
 
 import { alert, debug, getQuestStore, log, notify } from "./api";
-import { claimQuest, enrollQuest, fetchQuests, isExpired, questProgress, reportVideoProgress, resolveExecutablePath, sendHeartbeat } from "./quests";
-import { getSettings, VIDEO_LEEWAY_SECONDS, videoPacing } from "./settings";
-import { Quest } from "./types";
+import { claimQuest, enrollQuest, fetchQuests, heartbeatRefusalBackoffMs, isExpired, postDesktopStyleHeartbeat, questProgress, reportVideoProgress, resolveExecutablePath, sendHeartbeat } from "./quests";
+import { getSettings, updateSettings, VIDEO_LEEWAY_SECONDS, videoPacing } from "./settings";
+import { EngineSnapshot, EngineState, Quest, QuestDisplayItem, QuestRunMode } from "./types";
 
 const VIDEO_TASKS = ["WATCH_VIDEO_ON_MOBILE", "WATCH_VIDEO"] as const;
 const HEARTBEAT_TASKS: Record<string, { kind: "play" | "activity" }> = {
@@ -39,7 +39,6 @@ const HEARTBEAT_TASKS: Record<string, { kind: "play" | "activity" }> = {
     PLAY_ON_DESKTOP_V2: { kind: "play" },
     PLAY_ACTIVITY: { kind: "activity" },
 };
-const REFUSED_BACKOFF_MS = 6 * 60 * 60 * 1000;
 const OFFLINE_BACKOFF_MS = 5 * 60 * 1000;
 const HEARTBEAT_MS = 60_000;
 const HEARTBEAT_TAIL_MS = 1_000;
@@ -57,6 +56,12 @@ let lastKnownQuestCount = 0;
 let scanTimer: ReturnType<typeof setInterval> | null = null;
 let running: RunningQuest | null = null;
 let enrolling = false;
+let engineState: EngineState = "Idle";
+let activeQuestId: string | null = null;
+let activeQuestName: string | null = null;
+let activeProgress = 0;
+let activeTarget = 0;
+let claimableCount = 0;
 const skipUntil = new Map<string, number>();
 const notifiedCompleted = new Set<string>();
 const executableByQuest = new Map<string, string | null>();
@@ -128,6 +133,7 @@ async function runVideoQuest(quest: Quest, taskType: string, target: number, gen
         if (!isActive(gen)) return false;
         if (!ok) return false;
         credited = next;
+        activeProgress = credited;
         if (credited >= target) break;
         await sleep(pacing.intervalMs);
     }
@@ -146,19 +152,21 @@ async function runHeartbeatQuest(quest: Quest, choice: Extract<TaskChoice, { kin
     let stalled = 0;
     while (isActive(gen)) {
         const sentAt = Date.now();
-        const reply = await sendHeartbeat(quest.id, applicationId, executablePath, false, taskType);
+        let reply = await sendHeartbeat(quest.id, applicationId, executablePath, false, taskType);
+        if (!reply.ok && [401, 403, 429].includes(reply.status)) {
+            reply = await postDesktopStyleHeartbeat(quest.id, applicationId, executablePath, false, taskType);
+        }
         debug(`heartbeat ${quest.id} (${taskType}): ok=${reply.ok}, HTTP ${reply.status}, progress=${reply.progressValue ?? "none"}, completed=${reply.completed}`);
         if (!isActive(gen)) return false;
         if (!reply.ok) {
-            // The expected failure mode on a phone identity is a 401
-            // (see quests.ts). Back the quest off instead of hammering.
+            const backoffMs = heartbeatRefusalBackoffMs(reply.status, reply.retryAfterMs);
             log.warn(`Heartbeat for quest ${quest.id} refused (HTTP ${reply.status}); disabling heartbeat completion for this quest for now.`);
-            skipUntil.set(quest.id, Date.now() + REFUSED_BACKOFF_MS);
+            skipUntil.set(quest.id, Date.now() + backoffMs);
             return false;
         }
         if (reply.completed) return true;
         if (reply.progressValue != null) {
-            if (reply.progressValue > best) { best = reply.progressValue; stalled = 0; }
+            if (reply.progressValue > best) { best = reply.progressValue; activeProgress = best; stalled = 0; }
             else if (++stalled >= STALLED_BEATS_LIMIT) {
                 log.warn(`Discord stopped counting time for quest ${quest.id}; giving up for now.`);
                 skipUntil.set(quest.id, Date.now() + OFFLINE_BACKOFF_MS * 6);
@@ -212,9 +220,13 @@ async function scan(gen: number): Promise<void> {
         else if (quest.userStatus?.claimedAt) debug(`scan: skipping quest ${quest.id} (${quest.name}): already completed and claimed`);
         else if (!quest.userStatus?.enrolledAt && !quest.userStatus?.completedAt && chooseTask(quest) === null) debug(`scan: skipping quest ${quest.id} (${quest.name}): no phone-completable task`);
     }
-    const usable = quests
+    let usable = quests
         .filter(q => !isExpired(q) && (skipUntil.get(q.id) ?? 0) <= now)
         .sort((a, b) => (a.expiresAt ? Date.parse(a.expiresAt) : Infinity) - (b.expiresAt ? Date.parse(b.expiresAt) : Infinity));
+    if (settings.runMode === "selected" && settings.targetQuestId) {
+        usable = usable.filter(q => q.id === settings.targetQuestId);
+    }
+    claimableCount = usable.filter(q => !!q.userStatus?.completedAt && !q.userStatus.claimedAt).length;
 
     // Claim pass (opt in, off by default; see settings.ts).
     if (settings.autoClaim) {
@@ -282,6 +294,10 @@ async function scan(gen: number): Promise<void> {
 
     const entry: RunningQuest = { questId: runnable.id, generation: gen, beatingAsDesktopTask: false, terminated: false };
     running = entry;
+    activeQuestId = runnable.id;
+    activeQuestName = runnable.name;
+    activeTarget = choice.target;
+    activeProgress = questProgress(runnable, choice.taskType);
     log.info(`Completing quest ${runnable.id} (${runnable.name}) via ${choice.kind} task ${choice.taskType}, target ${choice.target}.`);
     try {
         const done = choice.kind === "video"
@@ -296,12 +312,17 @@ async function scan(gen: number): Promise<void> {
         skipUntil.set(runnable.id, Date.now() + OFFLINE_BACKOFF_MS);
     } finally {
         if (running === entry) running = null;
+        activeQuestId = null;
+        activeQuestName = null;
+        activeProgress = 0;
+        activeTarget = 0;
     }
 }
 
 export function startEngine(): void {
     stopEngine();
     const gen = generation;
+    engineState = "Running";
     const intervalSeconds = Math.max(15, getSettings().pollIntervalSeconds || 60);
     // First scan shortly after load, then on the configured interval.
     setTimeout(() => { void scan(gen); }, 5_000);
@@ -311,6 +332,7 @@ export function startEngine(): void {
 
 export function stopEngine(): void {
     generation++;
+    engineState = "Idle";
     if (scanTimer) {
         clearInterval(scanTimer);
         scanTimer = null;
@@ -330,6 +352,35 @@ export function stopEngine(): void {
     log.info("KornolQuest engine stopped.");
 }
 
+export function pauseEngine(): void {
+    stopEngine();
+    engineState = "Paused";
+    log.info("KornolQuest engine paused.");
+}
+
+export function startQuest(targetQuestId: string | null, runMode: QuestRunMode): void {
+    updateSettings({
+        autoComplete: true,
+        targetQuestId,
+        runMode,
+    });
+    startEngine();
+    void scan(generation);
+    notify(runMode === "selected" ? "Selected quest started." : "Auto-until-done queue started.");
+}
+
+export function getEngineSnapshot(): EngineSnapshot {
+    return {
+        state: engineState,
+        activeQuestId,
+        activeQuestName,
+        activeProgress,
+        activeTarget,
+        trackedCount: lastKnownQuestCount,
+        claimableCount,
+    };
+}
+
 /** One manual scan, exposed for the settings page's "Run now" row. */
 export function runScanNow(): void {
     void scan(generation);
@@ -340,25 +391,38 @@ export function getTrackedQuestCount(): number {
     return lastKnownQuestCount;
 }
 
-/** Snapshot of current quests for the settings page list. */
-export async function listQuestsForDisplay(): Promise<Array<{ name: string; detail: string }>> {
+/** Snapshot of current quests for the settings page selector and quest list. */
+export async function listQuestsForDisplay(): Promise<QuestDisplayItem[]> {
     const quests = await fetchQuests().catch(() => [] as Quest[]);
     lastKnownQuestCount = quests.length;
+    claimableCount = quests.filter(q => !!q.userStatus?.completedAt && !q.userStatus?.claimedAt).length;
     return quests.map(quest => {
         const status = quest.userStatus;
+        const choice = chooseTask(quest);
+        const progress = choice ? questProgress(quest, choice.taskType) : 0;
+        const target = choice?.target ?? 0;
         let detail = "Not enrolled";
         if (status?.claimedAt) detail = "Claimed";
         else if (status?.completedAt) detail = "Completed, unclaimed";
         else if (status?.enrolledAt) {
-            const choice = chooseTask(quest);
             if (choice) {
-                const progress = questProgress(quest, choice.taskType);
                 detail = `Enrolled, ${Math.floor(progress)} / ${choice.target} (${choice.kind})`;
             } else {
                 detail = "Enrolled, no phone-completable task";
             }
         }
         if (quest.expiresAt) detail += `, expires ${quest.expiresAt.slice(0, 10)}`;
-        return { name: quest.name, detail };
+        return {
+            id: quest.id,
+            name: quest.name,
+            detail,
+            expiresAt: quest.expiresAt,
+            progress,
+            target,
+            enrolled: !!status?.enrolledAt,
+            completed: !!status?.completedAt,
+            claimable: !!status?.completedAt && !status.claimedAt,
+            eligible: !isExpired(quest) && choice !== null,
+        };
     });
 }
