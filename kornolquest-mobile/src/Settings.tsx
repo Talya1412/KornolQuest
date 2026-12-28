@@ -5,25 +5,22 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-// Settings screen, built from the client's own form components
-// (@vendetta/ui/components Forms), the standard settings surface for
-// Vendetta-lineage plugins. Every component is looked up defensively:
-// if a client build renames a form control, the page degrades to text
-// rows instead of crashing the settings UI.
-
 import { React } from "@vendetta/metro/common";
 import { useProxy } from "@vendetta/storage";
 import { storage } from "@vendetta/plugin";
 import { Forms } from "@vendetta/ui/components";
 import { copyToClipboard, getLogBuffer, isClipboardAvailable, notify } from "./api";
+import {
+    getEngineSnapshot,
+    listQuestsForDisplay,
+    pauseEngine,
+    runScanNow,
+    startQuest,
+} from "./engine";
 import { getSettings, updateSettings } from "./settings";
-import { getTrackedQuestCount, listQuestsForDisplay, runScanNow } from "./engine";
 import { checkForUpdates, PLUGIN_NAME, PLUGIN_VERSION } from "./updates";
-import { SpeedMode } from "./types";
+import { QuestDisplayItem, QuestRunMode, SpeedMode } from "./types";
 
-// vendetta-types only declares a subset of the Forms surface; the real
-// components exist across the lineage, so destructure through any and
-// keep the runtime guards below.
 const { FormSection, FormRow, FormSwitchRow, FormText, FormDivider } = (Forms ?? {}) as any;
 
 function Section({ title, children }: any) {
@@ -57,23 +54,30 @@ function SwitchRow({ label, subLabel, settingKey }: any) {
 }
 
 const SPEED_MODES: Array<{ mode: SpeedMode; label: string; subLabel: string }> = [
-    { mode: "realtime", label: "Realtime", subLabel: "Reports video progress exactly like the real player, in small steps." },
-    { mode: "balanced", label: "Balanced", subLabel: "Slightly larger reports, fewer requests. Same server side speed cap." },
-    { mode: "fast", label: "Fast", subLabel: "Largest report steps. Cannot outrun the server's elapsed time cap; fewer, chunkier reports only." },
+    { mode: "realtime", label: "Realtime", subLabel: "Small reports close to the real mobile player." },
+    { mode: "balanced", label: "Balanced", subLabel: "Larger reports with fewer requests." },
+    { mode: "fast", label: "Fast", subLabel: "Chunky reports with the same server elapsed-time cap." },
 ];
 
 export default function SettingsPage() {
     useProxy(storage);
     const settings = getSettings();
-    const [quests, setQuests] = React.useState<Array<{ name: string; detail: string }> | null>(null);
+    const [quests, setQuests] = React.useState<QuestDisplayItem[] | null>(null);
     const [updateStatus, setUpdateStatus] = React.useState<string | null>(null);
     const [checkingUpdate, setCheckingUpdate] = React.useState(false);
-    // Bumped by "Refresh diagnostics" so the log buffer snapshot re-reads.
-    const [, setDiagTick] = React.useState(0);
+    const [consoleFilter, setConsoleFilter] = React.useState<"All" | "Progress" | "Errors">("All");
+    const [, setRefreshTick] = React.useState(0);
 
     const loadQuests = () => {
         listQuestsForDisplay().then(setQuests).catch(() => setQuests([]));
+        setRefreshTick(tick => tick + 1);
     };
+
+    React.useEffect(() => {
+        loadQuests();
+        const timer = setInterval(loadQuests, 10_000);
+        return () => clearInterval(timer);
+    }, []);
 
     const runUpdateCheck = () => {
         if (checkingUpdate) return;
@@ -85,35 +89,166 @@ export default function SettingsPage() {
             .finally(() => setCheckingUpdate(false));
     };
 
-    const settingsSummary = [
-        `auto enroll ${settings.autoEnroll ? "on" : "off"}`,
-        `auto complete ${settings.autoComplete ? "on" : "off"}`,
-        `auto claim ${settings.autoClaim ? "on" : "off"}`,
-        `speed ${settings.speedMode}`,
-        `heartbeats ${settings.experimentalHeartbeats ? "on" : "off"}`,
-        `scan every ${settings.pollIntervalSeconds}s`,
-    ].join(", ");
-
-    const logLines = settings.debugMode ? getLogBuffer().slice(-50) : [];
-    const diagnosticsText = [
-        `${PLUGIN_NAME} v${PLUGIN_VERSION}`,
-        `Tracked quests (last scan): ${getTrackedQuestCount()}`,
-        `Settings: ${settingsSummary}`,
-        "",
-        ...logLines,
+    const snapshot = getEngineSnapshot();
+    const claimable = (quests ?? []).filter(quest => quest.claimable);
+    const eligible = (quests ?? []).filter(quest => quest.eligible);
+    const selectedExists = !!settings.targetQuestId && eligible.some(quest => quest.id === settings.targetQuestId);
+    const activeProgress = snapshot.activeTarget > 0
+        ? `${Math.floor(snapshot.activeProgress)} / ${snapshot.activeTarget}`
+        : "No active quest";
+    const engineSummary = [
+        `Engine: ${snapshot.state}`,
+        `Active: ${snapshot.activeQuestName ?? "None"}`,
+        `Progress: ${activeProgress}`,
+        `Tracked: ${snapshot.trackedCount}`,
+        `Claimable: ${snapshot.claimableCount}`,
     ].join("\n");
+
+    const logLines = getLogBuffer();
+    const filteredLogs = logLines.filter(line => {
+        if (consoleFilter === "All") return true;
+        if (consoleFilter === "Errors") return /\b(WARN|ERROR)\b/.test(line);
+        return /\b(INFO|DEBUG)\b/.test(line);
+    }).slice(-80);
+
+    const setMode = (mode: QuestRunMode) => {
+        updateSettings({ runMode: mode });
+        setRefreshTick(tick => tick + 1);
+    };
+
+    const startSelectedOrQueue = () => {
+        if (settings.runMode === "selected") {
+            if (!settings.targetQuestId || !selectedExists) {
+                notify("Choose an eligible quest first.");
+                return;
+            }
+            startQuest(settings.targetQuestId, "selected");
+            return;
+        }
+        startQuest(null, "auto");
+    };
 
     return (
         <>
-            <Section title="Automation">
-                <SwitchRow label="Auto enroll" subLabel="Accept new quests automatically, one at a time, soonest expiring first." settingKey="autoEnroll" />
-                {FormDivider && <FormDivider />}
-                <SwitchRow label="Auto complete" subLabel="Complete enrolled quests in the background. Video quests run at the pace of the real player." settingKey="autoComplete" />
-                {FormDivider && <FormDivider />}
-                <SwitchRow label="Auto claim rewards" subLabel="Off by default, like desktop Questify and Venus: claiming is the one step they leave to a manual tap." settingKey="autoClaim" />
+            <Section title="Status Summary">
+                {FormText && <FormText>{`${PLUGIN_NAME} v${PLUGIN_VERSION}`}</FormText>}
+                {FormText && <FormText>{engineSummary}</FormText>}
+                {FormRow && (
+                    <FormRow
+                        label="Start Quest"
+                        subLabel={settings.runMode === "selected" ? "Start the selected quest and enable auto complete." : "Start the soonest-expiring eligible quest and chain until done."}
+                        onPress={startSelectedOrQueue}
+                    />
+                )}
+                {FormRow && (
+                    <FormRow
+                        label="Stop / Pause"
+                        subLabel="Pause automation and send a terminal heartbeat if one is active."
+                        onPress={() => pauseEngine()}
+                    />
+                )}
             </Section>
 
-            <Section title="Video speed">
+            <Section title="Quest Target">
+                {FormRow && (
+                    <FormRow
+                        label="Specific Quest"
+                        subLabel="Run only the quest selected below."
+                        trailing={settings.runMode === "selected" ? "Selected" : undefined}
+                        onPress={() => setMode("selected")}
+                    />
+                )}
+                {FormRow && (
+                    <FormRow
+                        label="Auto Until Done"
+                        subLabel="Chain eligible quests, soonest expiring first."
+                        trailing={settings.runMode === "auto" ? "Selected" : undefined}
+                        onPress={() => setMode("auto")}
+                    />
+                )}
+                {settings.runMode === "selected" && (
+                    <>
+                        {eligible.length === 0 && FormText && <FormText>No eligible quests loaded. Refresh the quest list.</FormText>}
+                        {eligible.map(quest => (
+                            FormRow
+                                ? <FormRow
+                                    key={quest.id}
+                                    label={quest.name}
+                                    subLabel={quest.detail}
+                                    trailing={settings.targetQuestId === quest.id ? "Selected" : undefined}
+                                    onPress={() => updateSettings({ targetQuestId: quest.id })}
+                                />
+                                : FormText ? <FormText key={quest.id}>{quest.name}: {quest.detail}</FormText> : null
+                        ))}
+                    </>
+                )}
+            </Section>
+
+            <Section title="Claimable Links">
+                {FormRow && (
+                    <FormRow
+                        label="Copy claimable links"
+                        subLabel={claimable.length ? `${claimable.length} completed quest(s) ready to claim.` : "No completed-unclaimed quests found."}
+                        onPress={() => {
+                            if (!claimable.length) {
+                                notify("No claimable quests found.");
+                                return;
+                            }
+                            const links = claimable.map(quest => `https://discord.com/quests/${quest.id}`).join("\n");
+                            notify(copyToClipboard(links) ? "Claimable links copied." : "Copying to the clipboard failed.");
+                        }}
+                    />
+                )}
+                {claimable.map(quest => (
+                    FormRow
+                        ? <FormRow
+                            key={quest.id}
+                            label={quest.name}
+                            subLabel={`https://discord.com/quests/${quest.id}`}
+                            onPress={() => notify(copyToClipboard(`https://discord.com/quests/${quest.id}`) ? "Quest link copied." : "Copying to the clipboard failed.")}
+                        />
+                        : FormText ? <FormText key={quest.id}>{quest.name}: https://discord.com/quests/{quest.id}</FormText> : null
+                ))}
+            </Section>
+
+            <Section title="Live Console">
+                {(["All", "Progress", "Errors"] as const).map(filter => (
+                    FormRow
+                        ? <FormRow
+                            key={filter}
+                            label={filter}
+                            subLabel={consoleFilter === filter ? "Selected" : `Show ${filter.toLowerCase()} log lines.`}
+                            trailing={consoleFilter === filter ? "Selected" : undefined}
+                            onPress={() => setConsoleFilter(filter)}
+                        />
+                        : null
+                ))}
+                {FormRow && (
+                    <FormRow
+                        label="Refresh console"
+                        subLabel="Refresh quest state and re-read the bounded log buffer."
+                        onPress={loadQuests}
+                    />
+                )}
+                {isClipboardAvailable() && FormRow && (
+                    <FormRow
+                        label="Copy logs"
+                        subLabel={`Copy ${filteredLogs.length} visible log line(s).`}
+                        onPress={() => notify(copyToClipboard(filteredLogs.join("\n")) ? "Logs copied." : "Copying to the clipboard failed.")}
+                    />
+                )}
+                {FormText && <FormText>{filteredLogs.length ? filteredLogs.join("\n") : "No log lines match this filter."}</FormText>}
+            </Section>
+
+            <Section title="Automation">
+                <SwitchRow label="Auto enroll" subLabel="Accept eligible quests, one at a time, soonest expiring first." settingKey="autoEnroll" />
+                {FormDivider && <FormDivider />}
+                <SwitchRow label="Auto complete" subLabel="Complete enrolled quests in the background." settingKey="autoComplete" />
+                {FormDivider && <FormDivider />}
+                <SwitchRow label="Auto claim rewards" subLabel="Opt-in only. Rewards are claimed by the plugin." settingKey="autoClaim" />
+            </Section>
+
+            <Section title="Video Speed">
                 {SPEED_MODES.map(({ mode, label, subLabel }) => (
                     FormRow ? (
                         <FormRow
@@ -130,7 +265,7 @@ export default function SettingsPage() {
             <Section title="Experimental">
                 <SwitchRow
                     label="Play and Activity heartbeats"
-                    subLabel="Tries to complete Play and Activity quests with desktop style heartbeats. Discord usually refuses play time reported with a phone identity (HTTP 401), so this mostly does not work from a plugin. Off by default."
+                    subLabel="Experimental and opt-in. Discord usually refuses phone-identity heartbeats."
                     settingKey="experimentalHeartbeats"
                 />
             </Section>
@@ -138,69 +273,48 @@ export default function SettingsPage() {
             <Section title="Developer">
                 <SwitchRow
                     label="Debug mode"
-                    subLabel="Verbose logging of engine decisions, quest skips, enroll and progress results, and update checks, plus a diagnostics section below. Logging only; quest behaviour does not change."
+                    subLabel="Enable verbose engine, quest protocol and update logs."
                     settingKey="debugMode"
                 />
             </Section>
-
-            <Section title="Updates">
-                {FormRow && (
-                    <FormRow
-                        label="Check for updates"
-                        subLabel={updateStatus ?? `You have v${PLUGIN_VERSION}. Tap to check GitHub for a newer build.`}
-                        onPress={runUpdateCheck}
-                    />
-                )}
-                {FormText && (
-                    <FormText>
-                        Updating itself is your client's job: if a newer version exists, re-add or refresh this plugin
-                        in your client's plugin manager and it will fetch the new build.
-                    </FormText>
-                )}
-            </Section>
-
-            {settings.debugMode && (
-                <Section title="Diagnostics">
-                    {FormText && <FormText>{`Version: ${PLUGIN_VERSION} (${PLUGIN_NAME})`}</FormText>}
-                    {FormText && <FormText>{`Tracked quests (last scan): ${getTrackedQuestCount()}`}</FormText>}
-                    {FormText && <FormText>{`Settings: ${settingsSummary}`}</FormText>}
-                    {FormRow && (
-                        <FormRow label="Refresh diagnostics" subLabel="Re-read the log buffer and counters." onPress={() => setDiagTick(tick => tick + 1)} />
-                    )}
-                    {isClipboardAvailable() && FormRow && (
-                        <FormRow
-                            label="Copy diagnostics"
-                            subLabel="Copies the version, counters and the log lines below to the clipboard."
-                            onPress={() => notify(copyToClipboard(diagnosticsText) ? "Diagnostics copied to the clipboard." : "Copying to the clipboard failed.")}
-                        />
-                    )}
-                    {FormText && <FormText>{logLines.length ? logLines.join("\n") : "No log lines yet. Run a scan to produce some."}</FormText>}
-                </Section>
-            )}
 
             <Section title="Quests">
                 {FormRow && (
                     <FormRow label="Run a scan now" subLabel="Fetch quests and continue automation immediately." onPress={() => runScanNow()} />
                 )}
                 {FormRow && (
-                    <FormRow label="Refresh quest list" subLabel="Load the current quests and their progress." onPress={loadQuests} />
+                    <FormRow label="Refresh quest list" subLabel="Load current quests and progress." onPress={loadQuests} />
                 )}
                 {quests === null && FormText && <FormText>Tap "Refresh quest list" to see your quests.</FormText>}
                 {Array.isArray(quests) && quests.length === 0 && FormText && <FormText>No quests found.</FormText>}
                 {Array.isArray(quests) && quests.map(quest => (
                     FormRow
-                        ? <FormRow key={quest.name + quest.detail} label={quest.name} subLabel={quest.detail} />
-                        : FormText ? <FormText key={quest.name}>{quest.name}: {quest.detail}</FormText> : null
+                        ? <FormRow key={quest.id} label={quest.name} subLabel={quest.detail} />
+                        : FormText ? <FormText key={quest.id}>{quest.name}: {quest.detail}</FormText> : null
                 ))}
+            </Section>
+
+            <Section title="Updates">
+                {FormRow && (
+                    <FormRow
+                        label="Check for updates"
+                        subLabel={updateStatus ?? `You have v${PLUGIN_VERSION}. Tap to check the remote manifest.`}
+                        onPress={runUpdateCheck}
+                    />
+                )}
+                {FormText && (
+                    <FormText>
+                        The client plugin manager applies updates. Refresh or re-add the plugin after a newer release is available.
+                    </FormText>
+                )}
             </Section>
 
             <Section title="About">
                 {FormText && (
                     <FormText>
-                        KornolQuest Mobile v{PLUGIN_VERSION} by Talya (GPL-3.0-or-later).
-                        Stream quests are never automated: they need a real Go Live session. Automating quests can violate
-                        Discord's Terms of Service, and Discord can pause quest access on accounts that complete quests
-                        automatically. Use at your own risk.
+                        {PLUGIN_NAME} v{PLUGIN_VERSION}, GPL-3.0-or-later.
+                        Stream quests are never automated. Mobile heartbeat completion is experimental and usually refused.
+                        Automating quests can violate Discord's Terms of Service. Use at your own risk.
                     </FormText>
                 )}
             </Section>

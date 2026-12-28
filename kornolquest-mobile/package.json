@@ -2,7 +2,7 @@
     "dependencies": {
         "@swc/helpers": "^0.4.14"
     },
-    "description": "Questify for mobile Discord client mods (Kettu / Bunny / Revenge, Vendetta lineage). Port of the desktop Questify plugin by Etorix, GPL-3.0-or-later.",
+    "description": "KornolQuest for mobile Discord client mods (Kettu / Bunny / Revenge, Vendetta lineage). Port of the desktop Questify plugin by Etorix, GPL-3.0-or-later.",
     "devDependencies": {
         "@rollup/plugin-commonjs": "^24.0.0",
         "@rollup/plugin-node-resolve": "^15.0.1",
@@ -20,5 +20,5 @@
         "build": "node build.mjs",
         "check": "tsc --noEmit"
     },
-    "version": "1.1.1"
+    "version": "1.2.0"
 }

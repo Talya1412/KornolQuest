@@ -173,17 +173,28 @@ export async function fetchQuests(): Promise<Quest[]> {
     return [];
 }
 
-async function restPost(url: string, body?: any): Promise<{ ok: boolean; status: number; body: any }> {
+async function restPost(url: string, body?: any): Promise<{ ok: boolean; status: number; body: any; retryAfterMs: number }> {
     const rest = getRest();
-    if (!rest) return { ok: false, status: 0, body: null };
+    if (!rest) return { ok: false, status: 0, body: null, retryAfterMs: 0 };
     try {
         const response = await rest.post({ url, body, retries: 1 });
-        const result = { ok: !!response?.ok, status: response?.status ?? 0, body: response?.body ?? null };
+        const responseBody = response?.body ?? null;
+        const retryAfter = typeof responseBody?.retry_after === "number"
+            ? responseBody.retry_after
+            : typeof responseBody?.retryAfter === "number"
+                ? responseBody.retryAfter
+                : 0;
+        const result = {
+            ok: !!response?.ok,
+            status: response?.status ?? 0,
+            body: responseBody,
+            retryAfterMs: Math.max(0, retryAfter * 1000),
+        };
         debug(`POST ${url} -> HTTP ${result.status}, ok=${result.ok}`);
         return result;
     } catch (error) {
         log.warn(`POST ${url} threw`, error);
-        return { ok: false, status: 0, body: null };
+        return { ok: false, status: 0, body: null, retryAfterMs: 0 };
     }
 }
 
@@ -269,6 +280,7 @@ export async function resolveExecutablePath(applicationId: string): Promise<stri
 export interface HeartbeatReply {
     ok: boolean;
     status: number;
+    retryAfterMs: number;
     /** Server credited progress for the task type, if the reply carried it. */
     progressValue: number | null;
     completed: boolean;
@@ -306,6 +318,41 @@ export async function sendHeartbeat(questId: string, applicationId: string, exec
     return {
         ok: result.ok,
         status: result.status,
+        retryAfterMs: result.retryAfterMs,
+        progressValue: typeof progressEntry?.value === "number" ? progressEntry.value : null,
+        completed: !!replyBody?.completed_at,
+        body: replyBody,
+    };
+}
+
+export function heartbeatRefusalBackoffMs(status: number, retryAfterMs: number): number {
+    if (retryAfterMs > 0) return retryAfterMs;
+    if (status === 429) return 15 * 60 * 1000;
+    if (status === 403) return 60 * 60 * 1000;
+    if (status === 401) return 6 * 60 * 60 * 1000;
+    return 5 * 60 * 1000;
+}
+
+export async function postDesktopStyleHeartbeat(
+    questId: string,
+    applicationId: string,
+    executablePath: string | null,
+    terminal: boolean,
+    taskType: string,
+): Promise<HeartbeatReply> {
+    const body: Record<string, any> = { terminal };
+    if (!terminal) {
+        body.application_id = applicationId;
+        if (executablePath) body.executable_path = executablePath;
+    }
+    const result = await restPost(`/quests/${questId}/heartbeat`, body);
+    const replyBody = result.body ?? {};
+    const progressEntry = replyBody?.progress?.[taskType];
+    debug(`desktop-style heartbeat fallback ${questId}: HTTP ${result.status}, ok=${result.ok}`);
+    return {
+        ok: result.ok,
+        status: result.status,
+        retryAfterMs: result.retryAfterMs,
         progressValue: typeof progressEntry?.value === "number" ? progressEntry.value : null,
         completed: !!replyBody?.completed_at,
         body: replyBody,
